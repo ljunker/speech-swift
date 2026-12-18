@@ -234,55 +234,58 @@ public final class KokoroTTSModel {
             for i in 0..<validSamples { audio[i] = ptr[i] }
         }
 
-        // Kokoro's E2E model often emits 100–300 ms of trailing artifacts
-        // past the real speech (random low-energy noise + an occasional
-        // loud-spike click, observed on iPhone playback). Find where real
-        // speech actually ended by walking backwards through 10 ms windows
-        // and locating the last window above a silence-energy threshold —
-        // then zero everything past that, plus a short ramp-down on the
-        // last few ms of real speech to avoid a click at the new boundary.
-        // Use a 50 ms window with a higher silence floor and require the
-        // window to be SUSTAINED above threshold — Kokoro's trailing
-        // artifacts are often a single 10–20 ms spike with low surrounding
-        // energy, so a tight short window otherwise mistakes them for
-        // speech. Real speech tails consistently above ~0.03 RMS over a
-        // 50 ms span; isolated artifact spikes don't. Soft word endings
-        // (German "Tisch", "Hamburg") fall under 0.030, so the floor is 0.015;
-        // lower values only keep more tail.
-        let win = max(1, Int(0.050 * Double(config.sampleRate)))
-        let silenceRMS: Float = 0.015
-        var speechEnd = validSamples
-        var i = validSamples - win
-        while i > 0 {
-            var sumSq: Float = 0
-            for j in 0..<win { let v = audio[i + j]; sumSq += v * v }
-            let rms = sqrt(sumSq / Float(win))
-            if rms > silenceRMS { speechEnd = i + win; break }
-            i -= win / 2  // 50 % overlap so we don't miss a window boundary
-        }
-        // Zero the trailing artifact region.
-        if speechEnd < validSamples {
-            for k in speechEnd..<validSamples { audio[k] = 0 }
-        }
-        // Linear fade-out on the last ~10 ms of the kept signal so the
-        // boundary between speech and the silenced region is also smooth.
-        let fadeSamples = min(speechEnd, Int(0.010 * Double(config.sampleRate)))
-        if fadeSamples >= 2 {
-            let start = speechEnd - fadeSamples
-            let denom = Float(fadeSamples - 1)
-            for k in 0..<fadeSamples {
-                let gain = Float(fadeSamples - 1 - k) / denom
-                audio[start + k] *= gain
-            }
-        }
+        Self.trimTrailingArtifacts(&audio, sampleRate: config.sampleRate)
         // The vocoder is not bounded to +-1: the packed-LSTM models occasionally
         // overshoot by a few percent. Clamp so callers get valid float PCM.
-        for k in 0..<speechEnd { audio[k] = min(1, max(-1, audio[k])) }
+        for k in audio.indices { audio[k] = min(1, max(-1, audio[k])) }
 
         let duration = Double(validSamples) / Double(config.sampleRate)
         let elapsedMs = elapsed * 1000
         AudioLog.inference.info("Kokoro E2E: \(tokenCount) tokens → \(validSamples) samples (\(String(format: "%.1f", duration))s) in \(String(format: "%.0f", elapsedMs))ms")
         return (audio, overran)
+    }
+
+    /// RMS floor of a 50 ms window that still counts as speech. Soft German
+    /// endings ("Straße", "Tisch") sit around 0.01, so this stays below them.
+    static let trailingSilenceRMS: Float = 0.008
+    /// Audio kept past the last window above the floor. Fricatives and final
+    /// schwas fade below any fixed floor before they end; the hangover keeps
+    /// them audible and fades out over its length.
+    static let trailingHangoverSeconds = 0.12
+
+    /// Silences Kokoro's trailing artifacts in place.
+    ///
+    /// The E2E model often emits 100–300 ms of noise past the real speech
+    /// (random low-energy noise and an occasional loud-spike click). Walks back
+    /// in overlapping 50 ms windows to the last one above
+    /// `trailingSilenceRMS`; the window is long enough that isolated 10–20 ms
+    /// spikes do not count as speech. Keeps `trailingHangoverSeconds` past it
+    /// with a linear fade-out, and zeroes everything after.
+    static func trimTrailingArtifacts(_ audio: inout [Float], sampleRate: Int) {
+        let count = audio.count
+        let win = max(1, Int(0.050 * Double(sampleRate)))
+        guard count > win else { return }
+        var lastSpeech = count
+        var i = count - win
+        while i > 0 {
+            var sumSq: Float = 0
+            for j in 0..<win { let v = audio[i + j]; sumSq += v * v }
+            if sqrt(sumSq / Float(win)) > trailingSilenceRMS { lastSpeech = i + win; break }
+            i -= win / 2  // 50 % overlap so we don't miss a window boundary
+        }
+        let hangover = Int(trailingHangoverSeconds * Double(sampleRate))
+        let speechEnd = min(count, lastSpeech + hangover)
+        if speechEnd < count {
+            for k in speechEnd..<count { audio[k] = 0 }
+        }
+        // Fade over the hangover (at least 10 ms) so the cut is click-free.
+        let fadeSamples = min(speechEnd, max(hangover, sampleRate / 100))
+        guard fadeSamples >= 2 else { return }
+        let start = speechEnd - fadeSamples
+        let denom = Float(fadeSamples - 1)
+        for k in 0..<fadeSamples {
+            audio[start + k] *= Float(fadeSamples - 1 - k) / denom
+        }
     }
 
     /// 5 ms linear fade-in at the start of a piece that follows another.
